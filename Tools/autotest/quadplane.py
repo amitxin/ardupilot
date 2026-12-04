@@ -1589,6 +1589,78 @@ class AutoTestQuadPlane(vehicle_test_suite.TestSuite):
                 raise NotAchievedException("Changed throttle output on mode change to QHOVER")
         self.disarm_vehicle()
 
+    def TailsitterTransition(self):
+        '''simple transition for tailsitter'''
+        self.customise_SITL_commandline(
+            [],
+            defaults_filepath=self.model_defaults_filepath('plane-tailsitter'),
+            model="plane-tailsitter",
+            wipe=True,
+        )
+        self.reboot_sitl()
+
+        self.fly_simple_transition('Transition FW done')
+
+        self.assert_transition_state_logging((10, 11, 12), [10, 12, 11, 10])
+
+    def assert_transition_state_logging(self, allowed_states, expected_states):
+        '''check that QTUN.Trn in the current onboard log only took values
+        from allowed_states and passed through expected_states in order'''
+        dfreader = self.dfreader_for_current_onboard_log()
+        states = []
+        while True:
+            m = dfreader.recv_match(type='QTUN')
+            if m is None:
+                break
+            if len(states) == 0 or states[-1] != m.Trn:
+                states.append(m.Trn)
+        self.progress(f"QTUN.Trn sequence: {states}")
+        if any(s not in allowed_states for s in states):
+            raise NotAchievedException(f"QTUN.Trn {states} not all in {allowed_states}")
+        remaining = iter(states)
+        if not all(s in remaining for s in expected_states):
+            raise NotAchievedException(f"QTUN.Trn {states} does not pass through {expected_states}")
+
+    def fly_simple_transition(self, transition_done_text):
+        '''take off in VTOL, transition to fixed-wing, fly for a while
+        and return in QRTL, failing on any ground strike before the
+        final landing descent and on a hard one at any time'''
+        self.context_push()
+        self.install_message_hook_context(vehicle_test_suite.TestSuite.FailFastHardGroundStrike(self, 5))
+        self.takeoff(30, mode='GUIDED')
+        self.context_push()
+        self.install_message_hook_context(vehicle_test_suite.TestSuite.FailFastStatusText(self, "SIM Hit ground"))
+        self.context_collect('STATUSTEXT')
+        self.set_rc(3, 2000)
+        self.change_mode('FBWA')
+        self.wait_statustext(transition_done_text, check_context=True, timeout=120)
+        self.delay_sim_time(10, reason="fly fixed-wing")
+        self.change_mode('QRTL')
+        self.wait_statustext('Land final started', check_context=True, timeout=300)
+        self.context_pop()
+        self.wait_disarmed(timeout=300)
+        self.context_pop()
+
+    def SLTTransition(self):
+        '''simple transition for separate lift thrust quadplane'''
+        self.fly_simple_transition('Transition done')
+
+        self.assert_transition_state_logging((0, 1, 2), [0, 1, 2])
+
+    def CopterTailsitterTransition(self):
+        '''simple transition for copter tailsitter'''
+        self.customise_SITL_commandline(
+            [],
+            defaults_filepath=self.model_defaults_filepath('quadplane-copter_tailsitter'),
+            model="quadplane-copter_tailsitter",
+            wipe=True,
+        )
+        self.reboot_sitl()
+
+        self.fly_simple_transition('Transition FW done')
+
+        self.assert_transition_state_logging((10, 11, 12), [10, 12, 11, 10])
+
     def CopterTailsitter(self):
         '''copter tailsitter test'''
         self.customise_SITL_commandline(
@@ -4720,6 +4792,8 @@ class AutoTestQuadPlane(vehicle_test_suite.TestSuite):
             self.TestLogDownload,
             self.QRTLGradualAltDescent,
             self.QAssist,
+            self.SLTTransition,
+            self.CopterTailsitterTransition,
             self.CopterTailsitter,
             self.ICEngine,
             self.ICEngineMission,
@@ -4788,6 +4862,7 @@ class AutoTestQuadPlane(vehicle_test_suite.TestSuite):
             self.Weathervane,
             self.GyroFFT,
             self.Tailsitter,
+            self.TailsitterTransition,
             self.ICEngineRPMGovernor,
             self.MidAirDisarmDisallowed,
             self.GUIDEDToAUTO,

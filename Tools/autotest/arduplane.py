@@ -6031,7 +6031,6 @@ return update()
         vinfo = vehicleinfo.VehicleInfo()
         vinfo_options = vinfo.options[self.vehicleinfo_key()]
         known_broken_frames = {
-            "plane-tailsitter": "unstable in hover; unflyable in cruise",
             "quadplane-can" : "needs CAN periph",
             "stratoblimp" : "not expected to fly normally",
             "glider" : "needs balloon lift",
@@ -6062,9 +6061,14 @@ return update()
                 # tailsitter needs extra re-boot to pick up the rotated AHRS view
                 self.reboot_sitl()
             self.wait_ready_to_arm()
+            self.context_push()
+            # normal landings strike the ground at up to ~6m/s vertically
+            # (plane-jet); crashes are well over 10m/s
+            self.install_message_hook_context(vehicle_test_suite.TestSuite.FailFastHardGroundStrike(self, 10))
             self.arm_vehicle()
             self.fly_mission(mission_file, strict=False, quadplane=quadplane, mission_timeout=400.0)
             self.wait_disarmed()
+            self.context_pop()
 
     def FlyEachFrameRCInput(self):
         '''Confirm each internal frame can be controlled with RC in the
@@ -6080,7 +6084,6 @@ return update()
         vinfo = vehicleinfo.VehicleInfo()
         vinfo_options = vinfo.options[self.vehicleinfo_key()]
         known_broken_frames = {
-            "plane-tailsitter": "unstable in hover; unflyable in cruise",
             "stratoblimp": "not expected to fly normally",
             "glider": "needs balloon lift",
             "plane-ice": "ICE engine needs starting; different takeoff regime",
@@ -6107,11 +6110,17 @@ return update()
                 continue
             model = frame_bits.get("model", frame)
             self.customise_SITL_commandline([], model=model, wipe=True)
+            if self.get_parameter('Q_TAILSIT_ENABLE'):
+                # tailsitter needs extra re-boot to pick up the rotated AHRS view
+                self.reboot_sitl()
             rc_reversed = frame in rc_pitch_reversed_frames
+            self.context_push()
+            self.install_message_hook_context(vehicle_test_suite.TestSuite.FailFastHardGroundStrike(self, 10))
             if self.get_parameter('Q_ENABLE'):
                 self.check_rc_input_direction_vtol(rc_pitch_reversed=rc_reversed)
             else:
                 self.check_rc_input_direction_fixedwing(rc_pitch_reversed=rc_reversed)
+            self.context_pop()
         # we deliberately do not land each frame (some aerobatic frames do
         # not land cleanly, and the direction check does not need it) -
         # customise_SITL_commandline restarts SITL for the next frame.  Do
@@ -12228,12 +12237,43 @@ return update()
         self.wait_current_waypoint(2, timeout=120)
         self.wait_text("Plane DAA", check_context=True, timeout=60)
 
-        # inject the diverging drone steadily for 25 s; the CPA gate must NOT avoid it
+        # Inject the diverging drone steadily for 25 s of simulated time.  The
+        # cadence has to be paced in simulated time: each injection reports the
+        # contact 150 m ahead of where the vehicle is now, so the gap only stays
+        # open while the reports keep coming.  Let them lapse and the vehicle
+        # closes on a position which is no longer being refreshed, the script
+        # warns that the feed is stale and prunes the contact, and what it is
+        # offered next is a contact it is closing on.  A receive which waits on
+        # a STATUSTEXT paces the loop by wall clock instead - fine while the
+        # vehicle is talking, but on a loaded machine the full timeout elapses,
+        # which at this speedup is several seconds of simulated time.
+        def avoiding_drone(text):
+            return "AVOIDING" in text and "Drone" in text
+
         tstart = self.get_sim_time()
-        while self.get_sim_time() - tstart < 25:
-            inject_diverging_drone()
-            m = self.mav.recv_match(type='STATUSTEXT', blocking=True, timeout=1)
-            if m is not None and "AVOIDING" in m.text and "Drone" in m.text:
+        last_injection = None
+        while True:
+            now = self.get_sim_time_cached()
+            if now - tstart > 25:
+                break
+            if last_injection is None or now - last_injection >= 0.5:
+                inject_diverging_drone()
+                last_injection = now
+            # any message keeps the cached simulated time moving; a short
+            # timeout keeps the injections on schedule when none arrives
+            m = self.mav.recv_match(blocking=True, timeout=0.1)
+            if m is None or m.get_type() != 'STATUSTEXT':
+                continue
+            if avoiding_drone(m.text):
+                raise NotAchievedException(
+                    "avoided a diverging drone ('%s') - the type-aware CPA standoff should "
+                    "have treated it as leaving" % m.text.strip())
+        # the receive above is not the only reader of the link: get_location(),
+        # inside the injection, waits for a GLOBAL_POSITION_INT and discards
+        # what it sees on the way, so an announcement can arrive where the loop
+        # cannot see it.  The collection started above catches those.
+        for m in self.context_collection('STATUSTEXT'):
+            if avoiding_drone(m.text):
                 raise NotAchievedException(
                     "avoided a diverging drone ('%s') - the type-aware CPA standoff should "
                     "have treated it as leaving" % m.text.strip())
@@ -12750,6 +12790,25 @@ return run, 1000
 
     def _PlaneDAAHungTrapFires(self, alert_only, cancel=None):
         self.install_planedaa_scripts()
+        if cancel is not None:
+            # Cancellation needs an active trap. Seed only the timer after
+            # real avoidance starts so the normal code still raises HUNG
+            # and enters RTL. The other callers exercise natural detection.
+            with open(self.installed_script_path("planedaa.lua")) as f:
+                content = f.read()
+            declaration = "    local function hung_update()\n"
+            progress_check = "        if hung_best_m == nil or range_m < (hung_best_m - progress_m) then\n"
+            if content.count(declaration) != 1 or content.count(progress_check) != 1:
+                raise NotAchievedException("DAA cancellation timer injection point changed")
+            content = content.replace(declaration, "    local cancellation_timer_primed = false\n" + declaration)
+            injection = '''        if not cancellation_timer_primed then
+            cancellation_timer_primed = true
+            hung_best_m = range_m
+            hung_since_ms = now_ms - uint32_t(hung_alrt_s * 1000)
+            gcs:send_text(6, "DAA cancellation timer primed")
+        end
+'''
+            self.install_script_content("planedaa.lua", content.replace(progress_check, injection + progress_check))
 
         self.set_parameters({
             "SCR_ENABLE": 1,
@@ -12789,12 +12848,13 @@ return run, 1000
         self.wait_ready_to_arm()
 
         self.set_parameters({
-            "WP_RADIUS": 20,            # the shortfall must not be swallowed by acceptance
+            "WP_RADIUS": 20,
+            "WP_MAX_RADIUS": 20,  # crossing the finish line outside this radius must not advance the mission
             "DAA_MARGIN_FENCE": margin_m,
             "DAA_HUNG_ALRT_S": 20,
             "DAA_TRAP_S": 0,  # latch the genuine HUNG event before the orbit geometry changes
-            "DAA_TRAP_ACT": 0 if alert_only else 1,  # RTL: no VTOL on this airframe, and it retargets to
-                                        # home - which is what the release rule must survive
+            # RTL retargets this fixed-wing airframe to home during the trap.
+            "DAA_TRAP_ACT": 0 if alert_only else 1,
             # The 100 m shortfall this test is built around (excl_radius/margin/
             # wp_from_centre above) was tuned against 1000 m probe/target-placement
             # distances - pin them explicitly rather than riding whatever DAA_LKAHD_M/
@@ -12825,6 +12885,8 @@ return run, 1000
             except AutoTestTimeoutException:
                 raise NotAchievedException(why)
 
+        if cancel is not None:
+            require_text("DAA cancellation timer primed", "avoidance never started for trap cancellation", timeout=60)
         require_text(
             "HUNG: no progress",
             "avoidance orbited an unreachable waypoint without ever reporting it as hung",
@@ -15395,6 +15457,26 @@ return update, 200
             target_compid=mavutil.mavlink.MAV_COMP_ID_GIMBAL
         )
 
+    def PreflightRebootROMBootloader(self):
+        '''Ensure a reboot to the ROM bootloader is refused where it is not supported, even if forced'''
+        REBOOT_SHUTDOWN_ACTION_REBOOT_TO_ROM_BOOTLOADER = 6
+        REBOOT_SHUTDOWN_CONDITIONS_FORCE = 20190226
+        self.wait_ready_to_arm()
+        self.run_cmd_int(
+            mavutil.mavlink.MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN,
+            p1=REBOOT_SHUTDOWN_ACTION_REBOOT_TO_ROM_BOOTLOADER,
+            want_result=mavutil.mavlink.MAV_RESULT_UNSUPPORTED,
+        )
+        self.arm_vehicle()
+        self.run_cmd_int(
+            mavutil.mavlink.MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN,
+            p1=REBOOT_SHUTDOWN_ACTION_REBOOT_TO_ROM_BOOTLOADER,
+            y=REBOOT_SHUTDOWN_CONDITIONS_FORCE,
+            want_result=mavutil.mavlink.MAV_RESULT_UNSUPPORTED,
+        )
+        # still running, not rebooted:
+        self.disarm_vehicle()
+
     def steplessAHRSSwitch(self):
         '''Ensure AHRS source switches have input shaping applied correctly'''
 
@@ -16970,6 +17052,7 @@ return update, 200
             self.SET_POSITION_TARGET_GLOBAL_INT_for_altitude,
             self.PlaneFollowAppletSanity,
             self.PreflightRebootComponent,
+            self.PreflightRebootROMBootloader,
             self.UTMGlobalPosition,
             self.UTMGlobalPositionWaypoint,
             self.PPPPeriph,
