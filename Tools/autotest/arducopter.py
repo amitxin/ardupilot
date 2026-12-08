@@ -4224,6 +4224,76 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         self.wait_disarmed()
         self.assert_at_home()
 
+    def BackupFenceDuringManualRecovery(self):
+        '''ensure backup fences breached during manual recovery are acted on when recovery ends'''
+        fence_radius = 20
+        self.set_parameters({
+            "FENCE_RADIUS": fence_radius,
+            "FENCE_TYPE": 2,  # circle only
+            "FENCE_ENABLE": 1,
+            "AVOID_ENABLE": 0,
+            "LOIT_SPEED_MS": 6,  # cross a backup fence every few seconds
+        })
+        self.wait_sensor_state(mavutil.mavlink.MAV_SYS_STATUS_GEOFENCE,
+                               present=True,
+                               enabled=True,
+                               healthy=True,
+                               timeout=30)
+        self.assert_fence_not_breached()
+        self.takeoff(10, mode='LOITER')
+        self.set_rc(2, 1100)
+        self.wait_mode('RTL', timeout=30)
+        self.assert_fence_breached()
+        # the fence places a backup fence 20m beyond each breach point;
+        # estimate where, for progress messages
+        backup_distance = self.distance_to_home(use_cached_home=True) + 20
+
+        # changing mode while breached starts a 10 second manual recovery
+        self.context_collect('STATUSTEXT')
+        self.change_mode('LOITER')
+        recovery_start = self.get_sim_time_cached()
+        self.wait_statustext("Manual recovery started", check_context=True)
+
+        # keep flying outwards for 20 seconds, tracking roughly where the
+        # fence will have placed each backup fence
+        crossing_times = []
+        rtl_time = None
+        while True:
+            t = self.get_sim_time_cached() - recovery_start
+            if t > 20:
+                break
+            distance = self.distance_to_home(use_cached_home=True)
+            if rtl_time is None and self.mode_is('RTL', cached=True):
+                rtl_time = t
+                rtl_distance = distance
+                self.progress("RTL %.1fs after manual recovery started, %.1fm from home" %
+                              (rtl_time, rtl_distance))
+            if distance >= backup_distance:
+                self.progress("Crossed backup fence (~%.1fm) %.1fs into recovery" % (backup_distance, t))
+                crossing_times.append(t)
+                backup_distance = distance + 20
+        self.set_rc(2, 1500)
+
+        if len(crossing_times) == 0 or crossing_times[0] > 9:
+            raise NotAchievedException("Did not cross a backup fence in the recovery window")
+        if rtl_time is None:
+            raise NotAchievedException("No RTL")
+        # the backup fence breach should be acted on as soon as recovery ends
+        if rtl_time < 9.5 or rtl_time > 10.5:
+            raise NotAchievedException("RTL not at the end of the manual recovery period")
+        # each backup fence is at least 20m beyond the last, so after
+        # k crossings a fresh breach is no closer than radius+20*(k+1).
+        # Don't count a crossing seen just before the RTL; it may be the
+        # breach which caused it
+        crossings = len([t for t in crossing_times if t < rtl_time - 0.5])
+        fresh_breach_min_distance = fence_radius + 20 * (crossings + 1)
+        if rtl_distance >= fresh_breach_min_distance:
+            raise NotAchievedException(
+                "RTL %.1fm from home could be a fresh backup fence breach (%u crossed, next >= %.1fm)" %
+                (rtl_distance, crossings, fresh_breach_min_distance))
+        self.wait_disarmed()
+        self.assert_at_home()
+
     def GPSGlitchLoiter(self, timeout=30, max_distance=20):
         """fly_gps_glitch_loiter_test. Fly south east in loiter and test
         reaction to gps glitch."""
@@ -21841,6 +21911,108 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             "FLOW_HGT_MIN": 0,
         })
 
+    def EK3_PerCoreLogging(self):
+        '''XKF5 and XKFA are logged for every core, not just the primary'''
+        # Under EK3_SRC_OPTIONS bit 3 each core runs its own source set, so the lane
+        # being investigated is usually not the primary one. XKF5 used to return early
+        # for anything but the primary and XKFA is written inside it, so that lane's
+        # innovations, terrain state and AGL KF were absent from the log entirely.
+        #
+        # The configuration mirrors EKF3SRCPerCore: GPS on core 0, VICON on core 1.
+        self.set_parameters({
+            "EK3_ENABLE": 1,
+            "AHRS_EKF_TYPE": 3,
+            "VISO_TYPE": 2,
+            "SERIAL5_PROTOCOL": 2,
+            "EK3_SRC2_POSXY": 6,
+            "EK3_SRC2_VELXY": 6,
+            "EK3_SRC2_POSZ": 6,
+            "EK3_SRC2_VELZ": 6,
+            "EK3_SRC2_YAW": 6,
+            "EK3_SRC_OPTIONS": 8,     # SRC_PER_CORE
+            "EK3_OPTIONS": 1 << 3,    # AglKfForOptflow, so XKFA is written at all
+        })
+        self.set_analog_rangefinder_parameters()
+        self.customise_SITL_commandline(["--serial5=sim:vicon"])
+
+        self.wait_ready_to_arm()
+        self.takeoff(10, mode='GUIDED')
+        self.do_RTL()
+
+        dfreader = self.dfreader_for_current_onboard_log()
+        cores = {"XKF5": set(), "XKFA": set()}
+        source_sets = {}
+        while True:
+            m = dfreader.recv_match(type=["XKF5", "XKFA", "XKFS"])
+            if m is None:
+                break
+            if m.get_type() == "XKFS":
+                source_sets.setdefault(m.C, set()).add(m.SS)
+            else:
+                cores[m.get_type()].add(m.C)
+
+        for mtype in ("XKF5", "XKFA"):
+            self.progress("%s cores seen: %s" % (mtype, sorted(cores[mtype])))
+            if not {0, 1}.issubset(cores[mtype]):
+                raise NotAchievedException(
+                    "%s was not logged for both cores (saw %s)"
+                    % (mtype, sorted(cores[mtype])))
+
+        # the core index is what the message carries, so a message logged twice for one
+        # core cannot masquerade as two. What does need proving is that the two cores
+        # were really running different source sets, or the configuration under test
+        # was not in force and the pass above means nothing.
+        self.progress("source sets per core: %s"
+                      % {c: sorted(v) for c, v in sorted(source_sets.items())})
+        if source_sets.get(0) != {0} or source_sets.get(1) != {1}:
+            raise NotAchievedException(
+                "cores were not on separate source sets (got %s)"
+                % {c: sorted(v) for c, v in sorted(source_sets.items())})
+
+    def EK3_PerCoreLoggingGated(self):
+        '''XKF5 is logged for the primary core only unless EK3_AFFINITY or SRC_PER_CORE is set'''
+        # stock SITL runs two EKF3 cores. With a shared source set and no EK3_AFFINITY
+        # the second core fuses the same data as the primary, so logging its XKF5 would
+        # only make the log larger. Setting EK3_AFFINITY lets the cores fuse different
+        # sensors so the second core's XKF5 is then required.
+        # (the SRC_PER_CORE half of the gate is covered by EK3_PerCoreLogging)
+        def fly_and_get_cores():
+            self.wait_ready_to_arm()
+            self.takeoff(10, mode='GUIDED')
+            self.do_RTL()
+
+            dfreader = self.dfreader_for_current_onboard_log()
+            cores = {"XKF1": set(), "XKF5": set()}
+            while True:
+                m = dfreader.recv_match(type=["XKF1", "XKF5"])
+                if m is None:
+                    break
+                cores[m.get_type()].add(m.C)
+            self.progress("cores seen: %s" % {k: sorted(v) for k, v in cores.items()})
+            if not {0, 1}.issubset(cores["XKF1"]):
+                raise NotAchievedException(
+                    "expected two EKF3 cores to be running (XKF1 saw %s)" % sorted(cores["XKF1"]))
+            return cores["XKF5"]
+
+        self.set_parameters({
+            "EK3_ENABLE": 1,
+            "AHRS_EKF_TYPE": 3,
+        })
+        self.reboot_sitl()
+
+        xkf5_cores = fly_and_get_cores()
+        if len(xkf5_cores) != 1:
+            raise NotAchievedException(
+                "XKF5 should be logged for the primary core only (saw %s)" % sorted(xkf5_cores))
+
+        self.set_parameter("EK3_AFFINITY", 2)  # baro affinity
+        self.reboot_sitl()
+
+        xkf5_cores = fly_and_get_cores()
+        if not {0, 1}.issubset(xkf5_cores):
+            raise NotAchievedException(
+                "XKF5 should be logged for both cores with EK3_AFFINITY set (saw %s)" % sorted(xkf5_cores))
+
     def ThrowDoubleDrop(self):
         '''Test a more complicated drop-mode scenario'''
         self.progress("Getting a lift to altitude")
@@ -23836,6 +24008,8 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.FlowHeightMinTerrainPath,
             self.FlowFocusHoldAfterLanding,
             self.FlowFocusHoldReleasesWithDeadRangeFinder,
+            self.EK3_PerCoreLogging,
+            self.EK3_PerCoreLoggingGated,
         ])
         return ret
 
@@ -28807,6 +28981,7 @@ return update, 1000
             self.PayloadPlaceMissionOpenGripper,
             self.PrecisionLoiterCompanion,
             self.BackupFence,
+            self.BackupFenceDuringManualRecovery,
             self.CorrectedDeltaVelocity,
             self.TakeoffGroundEffectAlt,
             self.BaroGroundEffectRangefinderSwitch,
@@ -29027,10 +29202,73 @@ return update, 1000
             # post-test reboot_sitl() location check passes
             self.customise_SITL_commandline([])
 
+    def DroneCANLuaRequest(self):
+        '''check Lua DroneCAN requests get every reply across the transfer ID wrap'''
+        self.install_script_content_context("dronecan_request.lua", """
+local GETSET_ID = 11
+local GETSET_SIG = uint64_t(0xA7B622F9, 0x39D1A4D5)
+local NODESTATUS_ID = 341
+local NODESTATUS_SIG = uint64_t(0x0F0868D0, 0xC1A7C6F1)
+local NUM_REQUESTS = 40 -- more than the 32 transfer IDs
+
+local nodestatus = DroneCAN_Handle(0, NODESTATUS_SIG, NODESTATUS_ID)
+nodestatus:subscribe()
+local getset = DroneCAN_Handle(0, GETSET_SIG, GETSET_ID)
+
+local node = nil
+local sent = 0
+local replies = 0
+local sent_ms = nil
+
+function update()
+  if node == nil then
+    local payload, nodeid = nodestatus:check_message()
+    if payload then
+      node = nodeid
+    end
+    return update, 100
+  end
+  if sent_ms then
+    if getset:check_message() then
+      replies = replies + 1
+      sent_ms = nil
+    elseif millis() - sent_ms > uint32_t(500) then
+      gcs:send_text(6, string.format("DCREQ: no reply to request %u", sent))
+      sent_ms = nil
+    else
+      return update, 10
+    end
+  end
+  if sent == NUM_REQUESTS then
+    gcs:send_text(6, string.format("DCREQ: %u/%u replies", replies, NUM_REQUESTS))
+    return
+  end
+  -- GetSet request for parameter index 0
+  if getset:request(node, string.pack("<BB", 0, 0)) then
+    sent = sent + 1
+    sent_ms = millis()
+  end
+  return update, 10
+end
+
+return update()
+""")
+        self.set_parameters({
+            "CAN_P1_DRIVER": 1,
+            "SCR_ENABLE": 1,
+        })
+        self.context_collect('STATUSTEXT')
+        self.reboot_sitl()
+        text = self.wait_text(r"DCREQ: \d+/\d+ replies", regex=True, timeout=60, check_context=True)
+        replies, requests = text.split()[1].split("/")
+        if replies != requests:
+            raise NotAchievedException(f"Missing DroneCAN replies: {text}")
+
     def testcan(self):
         ret = ([
             self.CANGPSCopterMission,
             self.TestLogDownloadMAVProxyCAN,
+            self.DroneCANLuaRequest,
         ])
         return ret
 
