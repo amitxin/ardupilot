@@ -5296,6 +5296,57 @@ return update()
 
         self.fly_home_land_and_disarm(timeout=150)
 
+    def FenceFBWBMinAltMargin(self):
+        '''Tests FBWB min altitude clamping respects FENCE_ALT_MIN + FENCE_MARGIN'''
+        alt_min = 50
+        margin = 15
+        safe_min = alt_min + margin
+        self.set_parameters({
+            "FENCE_TYPE": 9,     # ALT_MAX | ALT_MIN
+            "FENCE_ACTION": 0,   # Report only
+            "FENCE_ALT_MAX": 200,
+            "FENCE_ALT_MIN": alt_min,
+            "FENCE_MARGIN": margin,
+            "FENCE_ALT_MIN_TP": 1,
+        })
+
+        self.wait_ready_to_arm()
+        home_alt = self.get_location().get_alt_m(AltFrame.ABSOLUTE)
+
+        self.takeoff(85)
+        self.do_fence_enable()
+
+        for frame_name, alt_tp, alt_param in [
+            ("ABOVE_HOME", 1, alt_min),
+            ("ABSOLUTE", 0, home_alt + alt_min),
+        ]:
+            self.progress("Testing FBWB min alt floor (%s)" % frame_name)
+            self.set_parameters({
+                "FENCE_ALT_MIN_TP": alt_tp,
+                "FENCE_ALT_MIN": alt_param,
+            })
+            self.change_altitude(home_alt + 85)
+            self.delay_sim_time(2, reason="update safe alt min")
+
+            self.change_mode('FBWB')
+            self.set_rc_from_map({3: 1700, 2: 2000})
+            self.delay_sim_time(25, reason="descend to FBWB min alt floor")
+
+            rel_alt = self.get_location().get_alt_m(AltFrame.ABSOLUTE) - home_alt
+            self.set_rc(2, 1500)
+            self.progress("%s: FBWB clamped at %.1fm (expected ~%.1fm)" % (frame_name, rel_alt, safe_min))
+
+            if rel_alt < safe_min - 5:
+                raise NotAchievedException("%s: FBWB descended to %.1fm, below safe floor %.1fm" %
+                                           (frame_name, rel_alt, safe_min))
+            if rel_alt > safe_min + 10:
+                raise NotAchievedException("%s: FBWB stayed at %.1fm, above expected floor %.1fm" %
+                                           (frame_name, rel_alt, safe_min))
+            self.assert_fence_sys_status(True, False, True)
+
+        self.do_fence_disable()
+        self.fly_home_land_and_disarm(timeout=150)
+
     def FenceMinAltAutoEnable(self):
         '''Tests autoenablement of the alt min fence and fences on arming'''
         self.set_parameters({
@@ -8697,6 +8748,35 @@ return update()
                     (seq, along, along_min, along_max))
             if abs(cross) > 25:
                 raise NotAchievedException("waypoint #%u completed %.1fm off the inbound leg" % (seq, cross))
+
+        self.fly_home_land_and_disarm()
+
+    def MAV_CMD_NAV_CONTINUE_AND_CHANGE_ALT(self):
+        '''test MAV_CMD_NAV_CONTINUE_AND_CHANGE_ALT mission item climb, descend and neutral'''
+        self.start_flying_simple_relhome_mission([
+            (mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, 0, 0, 30),
+            (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 400, 0, 50),
+            (mavutil.mavlink.MAV_CMD_NAV_CONTINUE_AND_CHANGE_ALT, 0, 0, 120, {'p1': 1}),  # climb
+            (mavutil.mavlink.MAV_CMD_NAV_CONTINUE_AND_CHANGE_ALT, 0, 0, 60, {'p1': 2}),  # descend
+            (mavutil.mavlink.MAV_CMD_NAV_CONTINUE_AND_CHANGE_ALT, 0, 0, 90, {'p1': 0}),  # neutral
+            (mavutil.mavlink.MAV_CMD_NAV_LOITER_UNLIM, 0, 0, 90),
+        ])
+
+        # each item completes on altitude alone, so the altitude when
+        # the mission moves on shows which target the vehicle used.
+        # All three directions also complete within 5m of the target
+        for (seq, alt_min, alt_max) in [
+                (3, 114, 130),  # climb to 120m
+                (4, 50, 66),    # descend to 60m
+                (5, 84, 96),    # neutral at 90m
+        ]:
+            self.wait_current_waypoint(seq, timeout=120)
+            self.wait_current_waypoint(seq+1, timeout=120)
+            alt = self.get_altitude(relative=True)
+            self.progress("Item %u complete at %.1fm" % (seq, alt))
+            if alt < alt_min or alt > alt_max:
+                raise NotAchievedException(
+                    "Item %u completed at %.1fm, want %.0f to %.0f" % (seq, alt, alt_min, alt_max))
 
         self.fly_home_land_and_disarm()
 
@@ -16689,6 +16769,7 @@ return update, 200
             self.FenceRTL,
             self.FenceRetRally,
             self.FenceAltCeilFloor,
+            self.FenceFBWBMinAltMargin,
             self.FenceMinAltAutoEnable,
             self.FenceMinAltAutoEnableAbort,
             self.GuidedRejectOutsideFence,
@@ -16759,6 +16840,7 @@ return update, 200
             self.MAV_CMD_DO_AUTOTUNE_ENABLE,
             self.MAV_CMD_NAV_ALTITUDE_WAIT,
             self.WaypointPassBy,
+            self.MAV_CMD_NAV_CONTINUE_AND_CHANGE_ALT,
             self.InteractTest,
             self.MAV_CMD_MISSION_START,
             self.TerrainRally,
