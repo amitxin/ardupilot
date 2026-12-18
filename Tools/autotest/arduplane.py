@@ -15557,6 +15557,71 @@ return update, 200
         self.wait_text("clear: Motors EStopped", timeout=30, check_context=True, regex=True)
         self.wait_ready_to_arm()
 
+    def FFTPrearms(self):
+        '''check FFT prearms work'''
+        self.set_parameters({
+            "FFT_ENABLE": 1,
+            "FFT_MAXHZ": 1,
+            "FFT_MINHZ": 200,
+        })
+        self.reboot_sitl()
+        self.assert_prearm_failure(
+            "FFT config MINHZ >= MAXHZ",
+            other_prearm_failures_fatal=False,
+            timeout=120,
+        )
+
+        self.context_collect('STATUSTEXT')
+        self.progress("A refused arm while broken must not skip the self-test")
+        self.run_cmd(
+            mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,
+            p1=1,
+            want_result=mavutil.mavlink.MAV_RESULT_FAILED,
+        )
+
+        self.progress("Fixing parameters should allow arming without a reboot")
+        self.set_parameters({
+            "FFT_MAXHZ": 300,
+            "FFT_MINHZ": 50,
+        })
+        self.wait_statustext("FFT: calibrated", check_context=True, timeout=60)
+        self.wait_ready_to_arm()
+
+        self.progress("Breaking parameters after a good config should block arming")
+        # arm straight after the edit, before the FFT's 1Hz update sees it
+        self.send_set_parameter("FFT_MINHZ", 400)
+        self.run_cmd(
+            mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,
+            p1=1,
+            want_result=mavutil.mavlink.MAV_RESULT_FAILED,
+        )
+        self.assert_prearm_failure("FFT config MINHZ >= MAXHZ")
+
+        self.progress("Repeated arming attempts must not bypass the check")
+        for i in range(3):
+            self.assert_arm_failure("Arm: FFT config MINHZ >= MAXHZ")
+
+        self.progress("MINHZ above the Nyquist limit (SITL gyros run at ~1kHz)")
+        self.set_parameters({
+            "FFT_MAXHZ": 495,
+            "FFT_MINHZ": 490,
+        })
+        self.assert_prearm_failure("FFT config MINHZ must be <")
+        self.assert_arm_failure("Arm: FFT config MINHZ must be <")
+
+        self.progress("MINHZ just below the reported limit should stay valid")
+        m = self.wait_statustext("FFT config MINHZ must be <", check_context=True)
+        limit = int(re.search(r"< (\d+)Hz", m.text).group(1))
+        self.set_parameter("FFT_MINHZ", limit - 1)
+        self.delay_sim_time(5, reason="let the FFT's 1Hz update run several times")
+        self.wait_ready_to_arm(timeout=30)
+
+        self.set_parameters({
+            "FFT_MAXHZ": 300,
+            "FFT_MINHZ": 50,
+        })
+        self.wait_ready_to_arm()
+
     def ScriptedArmingChecksAppletRally(self):
         """ Applet for Arming Checks will prevent a vehicle from arming based on scripted checks
             """
@@ -15761,6 +15826,7 @@ return update, 200
         lng = int(here.lng * 1e7)
         DENIED = mavutil.mavlink.MAV_RESULT_DENIED
         FAILED = mavutil.mavlink.MAV_RESULT_FAILED
+        UNSUPPORTED_FRAME = mavutil.mavlink.MAV_RESULT_COMMAND_UNSUPPORTED_MAV_FRAME
 
         self.change_mode('FBWA')
 
@@ -15771,7 +15837,7 @@ return update, 200
             p6=lng,
             p7=100,
             frame=mavutil.mavlink.MAV_FRAME_LOCAL_NED,
-            want_result=DENIED,
+            want_result=UNSUPPORTED_FRAME,
         )
         self.run_cmd_int(
             mavutil.mavlink.MAV_CMD_DO_REPOSITION,
@@ -15805,7 +15871,7 @@ return update, 200
             mavutil.mavlink.MAV_CMD_DO_CHANGE_ALTITUDE,
             p1=100,
             p2=mavutil.mavlink.MAV_FRAME_LOCAL_NED,
-            want_result=DENIED,
+            want_result=UNSUPPORTED_FRAME,
         )
 
         self.start_subtest("DO_CHANGE_SPEED outside AUTO and GUIDED")
@@ -15877,7 +15943,7 @@ return update, 200
             mavutil.mavlink.MAV_CMD_GUIDED_CHANGE_ALTITUDE,
             p7=100,
             frame=mavutil.mavlink.MAV_FRAME_LOCAL_NED,
-            want_result=DENIED,
+            want_result=UNSUPPORTED_FRAME,
         )
 
         self.start_subtest("GUIDED_CHANGE_HEADING bad parameters")
@@ -15924,7 +15990,7 @@ return update, 200
             mavutil.mavlink.MAV_CMD_NAV_TAKEOFF,
             p7=10,
             frame=mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT,
-            want_result=DENIED,
+            want_result=UNSUPPORTED_FRAME,
         )
         self.run_cmd(
             mavutil.mavlink.MAV_CMD_DO_VTOL_TRANSITION,
@@ -16671,6 +16737,109 @@ return update, 200
                 self.wait_message_field_values('VFR_HUD', {'airspeed': airspeed}, epsilon=0.5)
                 self.wait_message_field_values('WIND', {'direction': direction, 'speed': speed}, epsilon=0.1)
 
+    def MissionItemTypes(self):
+        '''fly every kind of mission item a plane flies, and each way a
+        mission can end'''
+        # each flight is a log of its own, which MAVProxy's tests of the
+        # path it draws for a mission are recorded from: logged from when
+        # the last one landed, so each has the mission, rally points and
+        # parameters it was flown with, and its start
+        self.set_parameters({
+            "LOG_DISARMED": 1,
+            "LOG_FILE_DSRMROT": 1,
+            "RTL_RADIUS": 150,
+            # the missions carry a DO_LAND_START, which ArduPlane will not
+            # arm with unless RTL_AUTOLAND says what it is for; this leaves
+            # a return to launch as it is
+            "RTL_AUTOLAND": 3,
+        })
+
+        def fly(filename):
+            self.load_mission(filename, strict=False)
+            self.set_current_waypoint(1, check_afterwards=False)
+            self.change_mode('AUTO')
+            self.wait_ready_to_arm()
+            self.arm_vehicle()
+
+        def land(first_landing_item):
+            # the landing the mission itself never reaches
+            self.set_current_waypoint(first_landing_item)
+            self.change_mode('AUTO')
+            self.wait_disarmed(timeout=600)
+
+        self.start_subtest("Every kind of item on the way, then a landing")
+        # every item which becomes the one being flown, in the order they
+        # are flown.  Waiting for each item to become current in turn is
+        # not a check of the order: what it waits for is also a
+        # subsequence of a mission flown with an extra lap of a loop
+        flown = []
+
+        def record_current(mav, m):
+            if m.get_type() != 'MISSION_CURRENT':
+                return
+            if m.seq < 1 or m.seq > 27:
+                # before the mission is started, or after it is over
+                return
+            if m.seq == 6:
+                # ArduPlane finishes the arc waypoint as it starts it, so
+                # whether the item is ever the current one when this
+                # message is sent is a matter of timing
+                return
+            if len(flown) and flown[-1] == m.seq:
+                return
+            flown.append(m.seq)
+
+        self.install_message_hook_context(record_current)
+        fly("items.txt")
+        # a speed change, and then the waypoints, the arc waypoint ArduPlane
+        # skips, the loiters, and the loops, in the order they are flown
+        self.wait_current_waypoint(3, timeout=120)
+        self.wait_airspeed(18, 22, minimum_duration=5, timeout=60)
+        for seq in (4, 5, 7, 8, 9, 10, 11, 12, 13,
+                    15, 16, 17, 15, 16, 17, 20, 21, 22, 20, 21, 22,
+                    25, 26, 27):
+            self.wait_current_waypoint(seq, timeout=600)
+        self.wait_disarmed(timeout=300)
+        self.progress("Flew %s" % str(flown))
+        # the whole flight, and only this: each loop flown twice, and the
+        # jump with no repeats not taken at all
+        expected = [1, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13,
+                    15, 16, 17, 15, 16, 17, 20, 21, 22, 20, 21, 22,
+                    25, 26, 27]
+        if flown != expected:
+            raise NotAchievedException("Flew %s, expected %s" %
+                                       (str(flown), str(expected)))
+
+        self.start_subtest("A return to launch, to a rally point")
+        # from the start again: a landed plane is still in the landing
+        # sequence, which it will not arm in
+        self.reboot_sitl()
+        self.wait_ready_to_arm()
+        rally = self.offset_location_ne(self.home_position_as_location(),
+                                        -600, 600)
+        rally.set_alt_m(80, AltFrame.ABOVE_HOME)
+        self.upload_rally_points_from_locations([rally])
+        fly("rtl.txt")
+        self.wait_mode('RTL', timeout=600)
+        self.wait_circling_point_with_radius(rally, 150, epsilon=30,
+                                             timeout=300)
+        land(6)
+
+        self.start_subtest("A loiter for ever")
+        self.reboot_sitl()
+        # a position logged before the takeoff starts, for its course
+        self.wait_ready_to_arm()
+        # cleared in this flight's log, rather than the last one's
+        self.clear_mission(mavutil.mavlink.MAV_MISSION_TYPE_RALLY)
+        fly("loiter-unlimited.txt")
+        self.wait_current_waypoint(3, timeout=300)
+        loiter = self.offset_location_ne(self.home_position_as_location(),
+                                         800, 1200)
+        self.wait_circling_point_with_radius(loiter, 120, epsilon=30,
+                                             timeout=300)
+        self.change_mode('LOITER')
+        land(5)
+
     def tests(self):
         '''return list of all tests'''
         ret = []
@@ -16786,6 +16955,7 @@ return update, 200
             self.TerrainMission,
             self.TerrainMissionInterrupt,
             self.AcroLocking,
+            self.FFTPrearms,
             self.InertialLabsEAHRS,
             self.KebniSensAItionExternalIMU,
             self.GpsSensorPreArmEAHRS,
@@ -16935,6 +17105,7 @@ return update, 200
             self.EXTENDED_SYS_STATE,
             self.PID_TUNING_axes,
             self.CustomController,
+            self.MissionItemTypes,
         ])
         return ret
 
@@ -17282,6 +17453,7 @@ return update, 200
         ret = {
             "LandingDrift": "Flapping test. See https://github.com/ArduPilot/ardupilot/issues/20054",
             "InteractTest": "requires user interaction",
+            "MissionItemTypes": "flies missions for MAVProxy's drawing tests; run explicitly",
             "ClimbThrottleSaturation": "requires https://github.com/ArduPilot/ardupilot/pull/27106 to pass",
             "SoaringClimbRate": "very bad sink rate",
         }

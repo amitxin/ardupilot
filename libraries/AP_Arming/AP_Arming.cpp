@@ -758,7 +758,7 @@ bool AP_Arming::gps_checks(bool report)
             const Location gps_loc = gps.location();
             Location ahrs_loc;
             if (AP::ahrs().get_location(ahrs_loc)) {
-                const float distance = gps_loc.get_distance(ahrs_loc);
+                const auto distance = gps_loc.get_distance(ahrs_loc);
                 if (distance > AP_ARMING_AHRS_GPS_ERROR_MAX) {
                     check_failed(Check::GPS, report, "GPS and AHRS differ by %4.1fm", (double)distance);
                     return false;
@@ -1958,7 +1958,8 @@ bool AP_Arming::arm(AP_Arming::Method method, const bool do_arming_checks)
 #if HAL_GYROFFT_ENABLED
     // make sure the FFT subsystem is enabled if arming checks have been disabled
     AP_GyroFFT *fft = AP::fft();
-    if (fft != nullptr) {
+    // only once armed: a refused attempt must not skip the FFT self-test
+    if (armed && fft != nullptr) {
         fft->prepare_for_arming();
     }
 #endif
